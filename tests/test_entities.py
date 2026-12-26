@@ -43,12 +43,16 @@ def make_settings(**overrides):
 class FakeDevice:
     """Stateful Anthias HTTP mock."""
 
-    def __init__(self, settings=None):
+    def __init__(self, settings=None, info=None):
         self.settings = make_settings() if settings is None else dict(settings)
+        self.info = dict(INFO) if info is None else dict(info)
         self.patches = []
         self.fail_patch = False
 
     def register(self, aioclient_mock):
+        async def get_info(method, url, data):
+            return AiohttpClientMockResponse(method, url, json=dict(self.info))
+
         async def get_settings(method, url, data):
             return AiohttpClientMockResponse(method, url, json=dict(self.settings))
 
@@ -61,7 +65,7 @@ class FakeDevice:
             self.settings.update(data)
             return AiohttpClientMockResponse(method, url, json={"message": "ok"})
 
-        aioclient_mock.get(INFO_URL, json=INFO)
+        aioclient_mock.get(INFO_URL, side_effect=get_info)
         aioclient_mock.get(SETTINGS_URL, side_effect=get_settings)
         aioclient_mock.patch(SETTINGS_URL, side_effect=patch_settings)
 
@@ -169,9 +173,9 @@ async def test_display_power_off_and_on_roundtrip(hass, aioclient_mock):
         "display_power_days": "0,1,2,3,4,5,6",
     }
     assert hass.states.get(DISPLAY_POWER_ENTITY).state == "off"
-    assert hass.states.get(SCHEDULE_ENTITY).state == "off"
-    assert hass.states.get(ON_TIME_ENTITY).state == "08:00:00"
-    assert hass.states.get(OFF_TIME_ENTITY).state == "18:00:00"
+    assert hass.states.get(SCHEDULE_ENTITY).state == "on"
+    assert hass.states.get(ON_TIME_ENTITY).state == "09:00:00"
+    assert hass.states.get(OFF_TIME_ENTITY).state == "09:01:00"
 
     await hass.services.async_call(
         "switch",
@@ -190,9 +194,10 @@ async def test_display_power_off_and_on_roundtrip(hass, aioclient_mock):
     assert hass.states.get(DISPLAY_POWER_ENTITY).state == "on"
     assert hass.states.get(SCHEDULE_ENTITY).state == "off"
     assert hass.states.get(ON_TIME_ENTITY).state == "08:00:00"
+    assert hass.states.get(OFF_TIME_ENTITY).state == "18:00:00"
 
 
-async def test_schedule_edits_while_display_off_update_saved_normal_only(
+async def test_schedule_edit_while_display_off_applies_directly(
     hass, aioclient_mock
 ):
     _entry, device = await setup_entry(hass, aioclient_mock)
@@ -202,18 +207,6 @@ async def test_schedule_edits_while_display_off_update_saved_normal_only(
         {"entity_id": DISPLAY_POWER_ENTITY},
         blocking=True,
     )
-    patches_before = list(device.patches)
-    override_settings = dict(device.settings)
-
-    await hass.services.async_call(
-        "switch",
-        "turn_on",
-        {"entity_id": SCHEDULE_ENTITY},
-        blocking=True,
-    )
-    assert device.patches == patches_before
-    assert device.settings == override_settings
-    assert hass.states.get(SCHEDULE_ENTITY).state == "on"
 
     await hass.services.async_call(
         "time",
@@ -221,9 +214,77 @@ async def test_schedule_edits_while_display_off_update_saved_normal_only(
         {"entity_id": ON_TIME_ENTITY, "time": "06:45:00"},
         blocking=True,
     )
-    assert device.patches == patches_before
-    assert device.settings == override_settings
+
+    assert device.patches[-1] == {"display_power_on_time": "06:45"}
+    assert hass.states.get(DISPLAY_POWER_ENTITY).state == "on"
+    assert hass.states.get(SCHEDULE_ENTITY).state == "on"
     assert hass.states.get(ON_TIME_ENTITY).state == "06:45:00"
+    assert hass.states.get(OFF_TIME_ENTITY).state == "09:01:00"
+
+
+async def test_schedule_switch_off_while_display_off_ends_override(
+    hass, aioclient_mock
+):
+    _entry, device = await setup_entry(hass, aioclient_mock)
+    await hass.services.async_call(
+        "switch",
+        "turn_off",
+        {"entity_id": DISPLAY_POWER_ENTITY},
+        blocking=True,
+    )
+
+    await hass.services.async_call(
+        "switch",
+        "turn_off",
+        {"entity_id": SCHEDULE_ENTITY},
+        blocking=True,
+    )
+
+    assert device.patches[-1] == {"display_power_schedule_enabled": False}
+    assert hass.states.get(DISPLAY_POWER_ENTITY).state == "on"
+    assert hass.states.get(SCHEDULE_ENTITY).state == "off"
+    assert hass.states.get(ON_TIME_ENTITY).state == "09:00:00"
+    assert hass.states.get(OFF_TIME_ENTITY).state == "09:01:00"
+
+
+async def test_entities_follow_external_device_schedule_change(
+    hass, aioclient_mock
+):
+    entry, device = await setup_entry(hass, aioclient_mock)
+    override = {
+        "display_power_schedule_enabled": True,
+        "display_power_on_time": "09:00",
+        "display_power_off_time": "09:01",
+        "display_power_days": "0,1,2,3,4,5,6",
+    }
+    device.settings.update(override)
+    await entry.runtime_data.async_refresh()
+    await hass.async_block_till_done()
+    assert hass.states.get(DISPLAY_POWER_ENTITY).state == "off"
+    assert hass.states.get(SCHEDULE_ENTITY).state == "on"
+    assert hass.states.get(ON_TIME_ENTITY).state == "09:00:00"
+
+    device.settings.update(
+        {
+            "display_power_schedule_enabled": True,
+            "display_power_on_time": "10:00",
+            "display_power_off_time": "20:00",
+            "display_power_days": "0,1,2,3,4",
+        }
+    )
+    await entry.runtime_data.async_refresh()
+    await hass.async_block_till_done()
+    assert hass.states.get(DISPLAY_POWER_ENTITY).state == "on"
+    assert hass.states.get(SCHEDULE_ENTITY).state == "on"
+    assert hass.states.get(ON_TIME_ENTITY).state == "10:00:00"
+    assert hass.states.get(OFF_TIME_ENTITY).state == "20:00:00"
+
+
+async def test_display_power_uses_api_reading_and_falls_back(
+    hass, aioclient_mock
+):
+    device = FakeDevice(info={**INFO, "display_power": "False"})
+    entry, _device = await setup_entry(hass, aioclient_mock, device=device)
     assert hass.states.get(DISPLAY_POWER_ENTITY).state == "off"
 
     await hass.services.async_call(
@@ -232,19 +293,31 @@ async def test_schedule_edits_while_display_off_update_saved_normal_only(
         {"entity_id": DISPLAY_POWER_ENTITY},
         blocking=True,
     )
-    assert device.patches[-1] == {
-        "display_power_schedule_enabled": True,
-        "display_power_on_time": "06:45",
-        "display_power_off_time": "18:00",
-        "display_power_days": "0,1,2,3,4,5",
-    }
+    assert device.patches == []
+    assert hass.states.get(DISPLAY_POWER_ENTITY).state == "off"
+
+    device.info["display_power"] = "True"
+    await entry.runtime_data.async_refresh()
+    await hass.async_block_till_done()
     assert hass.states.get(DISPLAY_POWER_ENTITY).state == "on"
-    assert hass.states.get(SCHEDULE_ENTITY).state == "on"
-    assert hass.states.get(ON_TIME_ENTITY).state == "06:45:00"
+
+    device.info["display_power"] = "Not available"
+    device.settings.update(
+        {
+            "display_power_schedule_enabled": True,
+            "display_power_on_time": "09:00",
+            "display_power_off_time": "09:01",
+            "display_power_days": "0,1,2,3,4,5,6",
+        }
+    )
+    await entry.runtime_data.async_refresh()
+    await hass.async_block_till_done()
+    assert hass.states.get(DISPLAY_POWER_ENTITY).state == "off"
 
 
 async def test_service_error_raises_home_assistant_error(hass, aioclient_mock):
     _entry, device = await setup_entry(hass, aioclient_mock)
+    settings_before = dict(device.settings)
     device.fail_patch = True
 
     with pytest.raises(HomeAssistantError):
@@ -254,6 +327,12 @@ async def test_service_error_raises_home_assistant_error(hass, aioclient_mock):
             {"entity_id": DISPLAY_POWER_ENTITY},
             blocking=True,
         )
+
+    assert device.settings == settings_before
+    assert hass.states.get(DISPLAY_POWER_ENTITY).state == "on"
+    assert hass.states.get(SCHEDULE_ENTITY).state == "off"
+    assert hass.states.get(ON_TIME_ENTITY).state == "08:00:00"
+    assert hass.states.get(OFF_TIME_ENTITY).state == "18:00:00"
 
 
 async def test_entities_unavailable_when_update_fails(hass, aioclient_mock):

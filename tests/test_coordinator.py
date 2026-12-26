@@ -56,6 +56,17 @@ def make_settings(**overrides):
     return settings
 
 
+def schedule_fields(settings):
+    return {
+        "display_power_schedule_enabled": settings[
+            "display_power_schedule_enabled"
+        ],
+        "display_power_on_time": settings["display_power_on_time"],
+        "display_power_off_time": settings["display_power_off_time"],
+        "display_power_days": settings["display_power_days"],
+    }
+
+
 class FakeClient:
     """Fake Anthias client for coordinator tests."""
 
@@ -111,6 +122,15 @@ async def make_coordinator(hass, client, entry_id="entry1"):
     return coordinator, entry
 
 
+async def make_fresh_coordinator(hass, client, entry_id="entry1"):
+    fresh_entry = MockConfigEntry(domain=DOMAIN, entry_id=entry_id)
+    fresh_entry.add_to_hass(hass)
+    coordinator = AnthiasCoordinator(hass, fresh_entry, client)
+    await coordinator._async_setup()
+    await coordinator.async_refresh()
+    return coordinator
+
+
 @pytest.mark.parametrize(
     ("value", "expected"),
     [
@@ -154,13 +174,7 @@ async def test_update_data_uses_device_schedule_when_no_override(hass):
     client = FakeClient()
     coordinator, _entry = await make_coordinator(hass, client)
 
-    assert coordinator.data.override_active is False
-    assert coordinator.data.schedule == ScheduleState(
-        enabled=False,
-        on_time="08:00",
-        off_time="18:00",
-        days="0,1,2,3,4,5",
-    )
+    assert coordinator.data.schedule == NORMAL_SCHEDULE
 
 
 async def test_update_data_failure_marks_update_failed(hass):
@@ -203,43 +217,7 @@ async def test_display_power_off_saves_schedule_and_patches_override(hass):
             "display_power_days": "0,1,2,3,4,5,6",
         }
     ]
-    assert coordinator.data.override_active is True
-    assert coordinator.data.schedule == ScheduleState(
-        enabled=False,
-        on_time="08:00",
-        off_time="18:00",
-        days="0,1,2,3,4,5",
-    )
-
-
-async def test_set_schedule_while_override_only_updates_saved_normal(hass):
-    client = FakeClient(settings=make_settings())
-    coordinator, _entry = await make_coordinator(hass, client)
-    await coordinator.async_set_display_power(False)
-    client.patched_payloads.clear()
-
-    await coordinator.async_set_schedule(enabled=True, on_time="07:00")
-
-    assert client.patched_payloads == []
-    assert coordinator.data.override_active is True
-    assert coordinator.data.schedule == ScheduleState(
-        enabled=True,
-        on_time="07:00",
-        off_time="18:00",
-        days="0,1,2,3,4,5",
-    )
-
-    await coordinator.async_set_display_power(True)
-
-    assert client.patched_payloads == [
-        {
-            "display_power_schedule_enabled": True,
-            "display_power_on_time": "07:00",
-            "display_power_off_time": "18:00",
-            "display_power_days": "0,1,2,3,4,5",
-        }
-    ]
-    assert coordinator.data.override_active is False
+    assert coordinator.data.schedule == OVERRIDE_SCHEDULE
 
 
 async def test_display_power_on_restores_normal_schedule(hass):
@@ -249,19 +227,104 @@ async def test_display_power_on_restores_normal_schedule(hass):
 
     await coordinator.async_set_display_power(True)
 
-    assert client.patched_payloads[-1] == {
-        "display_power_schedule_enabled": False,
-        "display_power_on_time": "08:00",
-        "display_power_off_time": "18:00",
-        "display_power_days": "0,1,2,3,4,5",
-    }
-    assert coordinator.data.override_active is False
+    assert client.patched_payloads[-1] == NORMAL_SCHEDULE.as_payload()
+    assert coordinator.data.schedule == NORMAL_SCHEDULE
+
+
+async def test_display_power_off_twice_preserves_saved_schedule(hass):
+    client = FakeClient(settings=make_settings())
+    coordinator, _entry = await make_coordinator(hass, client)
+    await coordinator.async_set_display_power(False)
+    client.patched_payloads.clear()
+
+    await coordinator.async_set_display_power(False)
+
+    assert client.patched_payloads == []
+    await coordinator.async_set_display_power(True)
+    assert client.patched_payloads[-1] == NORMAL_SCHEDULE.as_payload()
+
+
+async def test_display_power_on_without_saved_schedule_disables_schedule(hass):
+    client = FakeClient(settings=OVERRIDE_SCHEDULE.as_payload())
+    coordinator, _entry = await make_coordinator(hass, client)
+
+    await coordinator.async_set_display_power(True)
+
+    assert client.patched_payloads == [
+        {
+            "display_power_schedule_enabled": False,
+            "display_power_on_time": "09:00",
+            "display_power_off_time": "09:01",
+            "display_power_days": "0,1,2,3,4,5,6",
+        }
+    ]
+    assert coordinator.data.schedule.enabled is False
+
+
+async def test_schedule_edit_while_override_applies_directly(hass):
+    client = FakeClient(settings=make_settings())
+    coordinator, _entry = await make_coordinator(hass, client)
+    await coordinator.async_set_display_power(False)
+    client.patched_payloads.clear()
+
+    await coordinator.async_set_schedule(on_time="07:00")
+
+    assert client.patched_payloads == [{"display_power_on_time": "07:00"}]
     assert coordinator.data.schedule == ScheduleState(
-        enabled=False,
-        on_time="08:00",
-        off_time="18:00",
+        enabled=True,
+        on_time="07:00",
+        off_time="09:01",
+        days="0,1,2,3,4,5,6",
+    )
+    await coordinator.async_set_display_power(False)
+    assert client.patched_payloads[-1] == OVERRIDE_SCHEDULE.as_payload()
+    await coordinator.async_set_display_power(True)
+    assert client.patched_payloads[-1] == {
+        "display_power_schedule_enabled": True,
+        "display_power_on_time": "07:00",
+        "display_power_off_time": "09:01",
+        "display_power_days": "0,1,2,3,4,5,6",
+    }
+
+
+async def test_noop_schedule_edit_while_override_preserves_saved_schedule(hass):
+    client = FakeClient(settings=make_settings())
+    coordinator, _entry = await make_coordinator(hass, client)
+    await coordinator.async_set_display_power(False)
+
+    await coordinator.async_set_schedule(on_time="09:00")
+
+    await coordinator.async_set_display_power(True)
+    assert client.patched_payloads[-1] == NORMAL_SCHEDULE.as_payload()
+
+
+async def test_external_change_clears_persisted_saved_schedule(hass):
+    client = FakeClient(settings=make_settings())
+    coordinator, _entry = await make_coordinator(hass, client)
+    await coordinator.async_set_display_power(False)
+    client.settings.update(
+        make_settings(
+            display_power_schedule_enabled=True,
+            display_power_on_time="10:00",
+            display_power_off_time="20:00",
+        )
+    )
+    await coordinator.async_refresh()
+    assert coordinator.data.schedule == ScheduleState(
+        enabled=True,
+        on_time="10:00",
+        off_time="20:00",
         days="0,1,2,3,4,5",
     )
+    client.settings.update(OVERRIDE_SCHEDULE.as_payload())
+    fresh_coordinator = await make_fresh_coordinator(hass, client)
+    await fresh_coordinator.async_set_display_power(True)
+    assert client.patched_payloads[-1] == {
+        "display_power_schedule_enabled": False,
+        "display_power_on_time": "09:00",
+        "display_power_off_time": "09:01",
+        "display_power_days": "0,1,2,3,4,5,6",
+    }
 
 
 async def test_in_flight_poll_does_not_clear_new_override(hass):
@@ -276,19 +339,10 @@ async def test_in_flight_poll_does_not_clear_new_override(hass):
     client.release_get.set()
     await asyncio.gather(poll_task, mutation_task)
 
-    assert coordinator.data.override_active is True
-    assert coordinator.data.schedule == ScheduleState(
-        enabled=False,
-        on_time="08:00",
-        off_time="18:00",
-        days="0,1,2,3,4,5",
-    )
-    assert client.settings == make_settings(
-        display_power_schedule_enabled=True,
-        display_power_on_time="09:00",
-        display_power_off_time="09:01",
-        display_power_days="0,1,2,3,4,5,6",
-    )
+    assert coordinator.data.schedule == OVERRIDE_SCHEDULE
+    assert schedule_fields(client.settings) == OVERRIDE_SCHEDULE.as_payload()
+    await coordinator.async_set_display_power(True)
+    assert client.patched_payloads[-1] == NORMAL_SCHEDULE.as_payload()
 
 
 async def test_override_persists_across_restart(hass):
@@ -296,19 +350,11 @@ async def test_override_persists_across_restart(hass):
     coordinator, _entry = await make_coordinator(hass, client)
     await coordinator.async_set_display_power(False)
 
-    fresh_entry = MockConfigEntry(domain=DOMAIN, entry_id="entry1")
-    fresh_entry.add_to_hass(hass)
-    coordinator2 = AnthiasCoordinator(hass, fresh_entry, client)
-    await coordinator2._async_setup()
-    await coordinator2.async_refresh()
+    coordinator2 = await make_fresh_coordinator(hass, client)
 
-    assert coordinator2.data.override_active is True
-    assert coordinator2.data.schedule == ScheduleState(
-        enabled=False,
-        on_time="08:00",
-        off_time="18:00",
-        days="0,1,2,3,4,5",
-    )
+    assert coordinator2.data.schedule == OVERRIDE_SCHEDULE
+    await coordinator2.async_set_display_power(True)
+    assert client.patched_payloads[-1] == NORMAL_SCHEDULE.as_payload()
 
 
 async def test_external_device_change_clears_override(hass):
@@ -319,7 +365,6 @@ async def test_external_device_change_clears_override(hass):
 
     await coordinator.async_refresh()
 
-    assert coordinator.data.override_active is False
     assert coordinator.data.schedule == ScheduleState(
         enabled=True,
         on_time="10:00",
@@ -336,20 +381,10 @@ async def test_api_error_on_display_power_off_leaves_state_unchanged(hass):
     with pytest.raises(HomeAssistantError):
         await coordinator.async_set_display_power(False)
 
-    assert coordinator.data.override_active is False
-    assert coordinator.data.schedule == ScheduleState(
-        enabled=False,
-        on_time="08:00",
-        off_time="18:00",
-        days="0,1,2,3,4,5",
-    )
+    assert coordinator.data.schedule == NORMAL_SCHEDULE
     client.fail_patch = False
-    fresh_entry = MockConfigEntry(domain=DOMAIN, entry_id="entry1")
-    fresh_entry.add_to_hass(hass)
-    coordinator2 = AnthiasCoordinator(hass, fresh_entry, client)
-    await coordinator2._async_setup()
-    await coordinator2.async_refresh()
-    assert coordinator2.data.override_active is False
+    coordinator2 = await make_fresh_coordinator(hass, client)
+    assert coordinator2.data.schedule == NORMAL_SCHEDULE
 
 
 async def test_api_error_on_display_power_on_preserves_override(hass):
@@ -361,26 +396,10 @@ async def test_api_error_on_display_power_on_preserves_override(hass):
     with pytest.raises(HomeAssistantError):
         await coordinator.async_set_display_power(True)
 
-    assert coordinator.data.override_active is True
-    assert coordinator.data.schedule == ScheduleState(
-        enabled=False,
-        on_time="08:00",
-        off_time="18:00",
-        days="0,1,2,3,4,5",
-    )
+    assert coordinator.data.schedule == OVERRIDE_SCHEDULE
     client.fail_patch = False
-    fresh_entry = MockConfigEntry(domain=DOMAIN, entry_id="entry1")
-    fresh_entry.add_to_hass(hass)
-    coordinator2 = AnthiasCoordinator(hass, fresh_entry, client)
-    await coordinator2._async_setup()
-    await coordinator2.async_refresh()
-    assert coordinator2.data.override_active is True
-    assert coordinator2.data.schedule == ScheduleState(
-        enabled=False,
-        on_time="08:00",
-        off_time="18:00",
-        days="0,1,2,3,4,5",
-    )
+    await coordinator.async_set_display_power(True)
+    assert client.patched_payloads[-1] == NORMAL_SCHEDULE.as_payload()
 
 
 async def test_api_error_on_set_schedule_preserves_state(hass):
@@ -391,25 +410,28 @@ async def test_api_error_on_set_schedule_preserves_state(hass):
     with pytest.raises(HomeAssistantError):
         await coordinator.async_set_schedule(enabled=True, on_time="07:00")
 
-    assert coordinator.data.schedule == ScheduleState(
-        enabled=False,
-        on_time="08:00",
-        off_time="18:00",
-        days="0,1,2,3,4,5",
-    )
+    assert coordinator.data.schedule == NORMAL_SCHEDULE
     client.fail_patch = False
-    fresh_entry = MockConfigEntry(domain=DOMAIN, entry_id="entry1")
-    fresh_entry.add_to_hass(hass)
-    coordinator2 = AnthiasCoordinator(hass, fresh_entry, client)
-    await coordinator2._async_setup()
-    await coordinator2.async_refresh()
-    assert coordinator2.data.override_active is False
-    assert coordinator2.data.schedule == ScheduleState(
-        enabled=False,
-        on_time="08:00",
-        off_time="18:00",
-        days="0,1,2,3,4,5",
-    )
+    coordinator2 = await make_fresh_coordinator(hass, client)
+    assert coordinator2.data.schedule == NORMAL_SCHEDULE
+
+
+async def test_api_error_on_schedule_edit_while_override_preserves_saved_schedule(
+    hass,
+):
+    client = FakeClient(settings=make_settings())
+    coordinator, _entry = await make_coordinator(hass, client)
+    await coordinator.async_set_display_power(False)
+    client.fail_patch = True
+
+    with pytest.raises(HomeAssistantError):
+        await coordinator.async_set_schedule(on_time="07:00")
+
+    assert coordinator.data.schedule == OVERRIDE_SCHEDULE
+    assert schedule_fields(client.settings) == OVERRIDE_SCHEDULE.as_payload()
+    client.fail_patch = False
+    await coordinator.async_set_display_power(True)
+    assert client.patched_payloads[-1] == NORMAL_SCHEDULE.as_payload()
 
 
 async def test_setup_and_unload_entry(hass, aioclient_mock):

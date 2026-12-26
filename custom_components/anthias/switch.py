@@ -8,7 +8,11 @@ from homeassistant.components.switch import SwitchEntity
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
-from .coordinator import AnthiasConfigEntry, AnthiasCoordinator
+from .coordinator import (
+    AnthiasConfigEntry,
+    AnthiasCoordinator,
+    display_power_is_on,
+)
 from .entity import AnthiasEntity
 
 
@@ -62,8 +66,10 @@ class AnthiasDisplayPowerSwitch(AnthiasEntity, SwitchEntity):
 
     @property
     def is_on(self) -> bool:
-        """Return whether the display is in normal (not forced-off) mode."""
-        return not self.coordinator.data.override_active
+        """Return whether the display is on according to the API state."""
+        return display_power_is_on(
+            self.coordinator.data.info, self.coordinator.data.schedule
+        )
 
     async def async_turn_on(self, **kwargs: Any) -> None:
         """Restore the normal schedule and turn the display on."""
