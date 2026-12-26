@@ -18,6 +18,9 @@ dev = [
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
 testpaths = ["tests"]
+markers = [
+  "live: tests against a real Anthias device (set ANTHIAS_LIVE_HOST)",
+]
 
 [tool.ruff]
 target-version = "py313"
