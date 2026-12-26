@@ -27,7 +27,7 @@
   "entity": {
     "switch": {
       "schedule": {
-        "name": "Display schedule"
+        "name": "Schedule"
       },
       "display_power": {
         "name": "Display power"
