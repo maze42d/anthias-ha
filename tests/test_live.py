@@ -101,7 +101,8 @@ async def test_live_anthias_integration(hass):
         assert hass.states.get(schedule_id).state == (
             "on" if original["display_power_schedule_enabled"] else "off"
         )
-        assert hass.states.get(display_power_id).state == "on"
+        expected_power = "off" if original == OVERRIDE_PAYLOAD else "on"
+        assert hass.states.get(display_power_id).state == expected_power
         assert hass.states.get(on_time_id).state == _time_state(
             original["display_power_on_time"]
         )
@@ -115,7 +116,7 @@ async def test_live_anthias_integration(hass):
             off_time_id: hass.states.get(off_time_id).state,
         }
 
-        # Display power off -> device override; schedule entities unchanged.
+        # Display power off -> device override; schedule entities show override.
         await hass.services.async_call(
             "switch",
             "turn_off",
@@ -124,10 +125,11 @@ async def test_live_anthias_integration(hass):
         )
         assert _schedule_payload(await client.get_device_settings()) == OVERRIDE_PAYLOAD
         assert hass.states.get(display_power_id).state == "off"
-        for entity_id, expected_state in normal_entity_states.items():
-            assert hass.states.get(entity_id).state == expected_state
+        assert hass.states.get(schedule_id).state == "on"
+        assert hass.states.get(on_time_id).state == "09:00:00"
+        assert hass.states.get(off_time_id).state == "09:01:00"
 
-        # Display power on -> device schedule restored.
+        # Display power on -> device schedule and entities restored.
         await hass.services.async_call(
             "switch",
             "turn_on",
@@ -138,6 +140,29 @@ async def test_live_anthias_integration(hass):
         assert hass.states.get(display_power_id).state == "on"
         for entity_id, expected_state in normal_entity_states.items():
             assert hass.states.get(entity_id).state == expected_state
+
+        # Editing schedule while display power is off exits forced-off mode.
+        await hass.services.async_call(
+            "switch",
+            "turn_off",
+            {"entity_id": display_power_id},
+            blocking=True,
+        )
+        edited_on_time = "07:30" if original["display_power_on_time"] != "07:30" else "07:45"
+        await hass.services.async_call(
+            "time",
+            "set_value",
+            {"entity_id": on_time_id, "time": f"{edited_on_time}:00"},
+            blocking=True,
+        )
+        settings = await client.get_device_settings()
+        assert settings["display_power_on_time"] == edited_on_time
+        assert hass.states.get(on_time_id).state == f"{edited_on_time}:00"
+        assert hass.states.get(display_power_id).state == "on"
+
+        await client.update_device_settings(original)
+        await entry.runtime_data.async_refresh()
+        await hass.async_block_till_done()
 
         # Edit schedule on time through the entity and restore it.
         new_on_time = "07:30" if original["display_power_on_time"] != "07:30" else "07:45"

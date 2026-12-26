@@ -10,9 +10,14 @@ digital signage players.
 - **Schedule on time** (`time`) — sets `display_power_on_time`.
 - **Schedule off time** (`time`) — sets `display_power_off_time`.
 - **Display power** switch — turns the display off without CEC by temporarily
-  overriding the device schedule to 09:00–09:01 and restoring the normal
-  schedule when turned back on. The schedule entities keep showing the user's
-  normal schedule while the override is active.
+  overriding the device schedule to 09:00–09:01 and restoring the saved normal
+  schedule when turned back on. Schedule entities always show the device's
+  actual schedule, so turning display power off updates them to the override
+  (schedule on, 09:00–09:01) and turning it on restores them. Display power
+  state comes from `info.display_power` when Anthias reports `True`/`False`,
+  otherwise it is inferred from whether the schedule is the override. Editing
+  schedule entities while display power is off applies the edit directly and
+  exits forced-off mode.
 
 ## Installation
 
