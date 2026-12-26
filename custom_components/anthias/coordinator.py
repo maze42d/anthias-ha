@@ -86,6 +86,35 @@ def _override_schedule() -> ScheduleState:
     )
 
 
+def reported_display_power(info: dict[str, Any]) -> bool | None:
+    """Return a usable on/off reading from info.display_power, if any."""
+    value = info.get("display_power")
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        normalized = value.strip().lower()
+        if normalized == "true":
+            return True
+        if normalized == "false":
+            return False
+    return None
+
+
+def is_override_schedule(schedule: ScheduleState) -> bool:
+    """Return whether schedule is exactly the forced-off override."""
+    return schedule == _override_schedule()
+
+
+def display_power_is_on(
+    info: dict[str, Any], schedule: ScheduleState
+) -> bool:
+    """Return display power state from API reading or schedule fallback."""
+    reported = reported_display_power(info)
+    if reported is not None:
+        return reported
+    return not is_override_schedule(schedule)
+
+
 class AnthiasCoordinator(DataUpdateCoordinator[AnthiasData]):
     """Coordinator for a single Anthias device."""
 

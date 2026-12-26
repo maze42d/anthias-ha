@@ -18,6 +18,9 @@ from custom_components.anthias.const import (
 from custom_components.anthias.coordinator import (
     AnthiasCoordinator,
     ScheduleState,
+    display_power_is_on,
+    is_override_schedule,
+    reported_display_power,
 )
 
 INFO = {
@@ -26,6 +29,19 @@ INFO = {
     "anthias_version": "v2026.12.1",
     "device_model": "Generic x86_64 Device",
 }
+
+OVERRIDE_SCHEDULE = ScheduleState(
+    enabled=True,
+    on_time="09:00",
+    off_time="09:01",
+    days="0,1,2,3,4,5,6",
+)
+NORMAL_SCHEDULE = ScheduleState(
+    enabled=False,
+    on_time="08:00",
+    off_time="18:00",
+    days="0,1,2,3,4,5",
+)
 
 
 def make_settings(**overrides):
@@ -93,6 +109,45 @@ async def make_coordinator(hass, client, entry_id="entry1"):
     await coordinator._async_setup()
     await coordinator.async_refresh()
     return coordinator, entry
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        (True, True),
+        (False, False),
+        ("True", True),
+        ("false", False),
+        (" true ", True),
+        ("Not available", None),
+        ("Mixed", None),
+        ("CEC error", None),
+        (None, None),
+        (1, None),
+    ],
+)
+def test_reported_display_power(value, expected):
+    assert reported_display_power({"display_power": value}) is expected
+
+
+def test_is_override_schedule():
+    assert is_override_schedule(OVERRIDE_SCHEDULE) is True
+    assert is_override_schedule(NORMAL_SCHEDULE) is False
+
+
+@pytest.mark.parametrize(
+    ("info_value", "schedule", "expected"),
+    [
+        ("Not available", OVERRIDE_SCHEDULE, False),
+        ("Not available", NORMAL_SCHEDULE, True),
+        ("False", NORMAL_SCHEDULE, False),
+        ("True", OVERRIDE_SCHEDULE, True),
+    ],
+)
+def test_display_power_is_on(info_value, schedule, expected):
+    assert (
+        display_power_is_on({"display_power": info_value}, schedule) is expected
+    )
 
 
 async def test_update_data_uses_device_schedule_when_no_override(hass):
