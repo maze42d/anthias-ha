@@ -1,0 +1,295 @@
+"""Tests for the Anthias coordinator and override logic."""
+
+from unittest.mock import AsyncMock, patch
+
+import pytest
+from homeassistant.exceptions import HomeAssistantError
+from pytest_homeassistant_custom_component.common import MockConfigEntry
+
+from custom_components.anthias import PLATFORMS
+from custom_components.anthias.api import AnthiasApiError
+from custom_components.anthias.const import (
+    CONF_API_TOKEN,
+    CONF_HOST,
+    CONF_VERIFY_SSL,
+    DOMAIN,
+)
+from custom_components.anthias.coordinator import (
+    AnthiasCoordinator,
+    ScheduleState,
+)
+
+INFO = {
+    "mac_address": "AA:BB",
+    "display_power": "Not available",
+    "anthias_version": "v2026.12.1",
+    "device_model": "Generic x86_64 Device",
+}
+
+
+def make_settings(**overrides):
+    settings = {
+        "player_name": "Lunrox",
+        "display_power_schedule_enabled": False,
+        "display_power_on_time": "08:00",
+        "display_power_off_time": "18:00",
+        "display_power_days": "0,1,2,3,4,5",
+    }
+    settings.update(overrides)
+    return settings
+
+
+class FakeClient:
+    """Fake Anthias client for coordinator tests."""
+
+    def __init__(self, settings=None, info=None):
+        self.settings = make_settings() if settings is None else dict(settings)
+        self.info = dict(INFO) if info is None else dict(info)
+        self.patched_payloads = []
+        self.fail_patch = False
+        self.fail_get = False
+
+    async def get_info(self):
+        if self.fail_get:
+            raise AnthiasApiError("get_info failed")
+        return dict(self.info)
+
+    async def get_device_settings(self):
+        if self.fail_get:
+            raise AnthiasApiError("get_device_settings failed")
+        return dict(self.settings)
+
+    async def update_device_settings(self, payload):
+        if self.fail_patch:
+            raise AnthiasApiError("PATCH failed")
+        self.patched_payloads.append(dict(payload))
+        self.settings.update(payload)
+
+
+async def make_coordinator(hass, client, entry_id="entry1"):
+    entry = MockConfigEntry(domain=DOMAIN, entry_id=entry_id)
+    entry.add_to_hass(hass)
+    coordinator = AnthiasCoordinator(hass, entry, client)
+    await coordinator._async_setup()
+    await coordinator.async_refresh()
+    return coordinator, entry
+
+
+async def test_update_data_uses_device_schedule_when_no_override(hass):
+    client = FakeClient()
+    coordinator, _entry = await make_coordinator(hass, client)
+
+    assert coordinator.data.override_active is False
+    assert coordinator.data.schedule == ScheduleState(
+        enabled=False,
+        on_time="08:00",
+        off_time="18:00",
+        days="0,1,2,3,4,5",
+    )
+
+
+async def test_update_data_failure_marks_update_failed(hass):
+    client = FakeClient()
+    coordinator, _entry = await make_coordinator(hass, client)
+    client.fail_get = True
+
+    await coordinator.async_refresh()
+
+    assert coordinator.last_update_success is False
+
+
+async def test_set_schedule_patches_device_when_no_override(hass):
+    client = FakeClient(settings=make_settings(display_power_on_time="07:00"))
+    coordinator, _entry = await make_coordinator(hass, client)
+
+    await coordinator.async_set_schedule(enabled=True, on_time="08:00")
+
+    assert client.patched_payloads == [
+        {
+            "display_power_schedule_enabled": True,
+            "display_power_on_time": "08:00",
+        }
+    ]
+    assert coordinator.data.schedule.enabled is True
+    assert coordinator.data.schedule.on_time == "08:00"
+
+
+async def test_display_power_off_saves_schedule_and_patches_override(hass):
+    client = FakeClient(settings=make_settings())
+    coordinator, _entry = await make_coordinator(hass, client)
+
+    await coordinator.async_set_display_power(False)
+
+    assert client.patched_payloads == [
+        {
+            "display_power_schedule_enabled": True,
+            "display_power_on_time": "09:00",
+            "display_power_off_time": "09:01",
+            "display_power_days": "0,1,2,3,4,5,6",
+        }
+    ]
+    assert coordinator.data.override_active is True
+    assert coordinator.data.schedule == ScheduleState(
+        enabled=False,
+        on_time="08:00",
+        off_time="18:00",
+        days="0,1,2,3,4,5",
+    )
+
+
+async def test_set_schedule_while_override_only_updates_saved_normal(hass):
+    client = FakeClient(settings=make_settings())
+    coordinator, _entry = await make_coordinator(hass, client)
+    await coordinator.async_set_display_power(False)
+    client.patched_payloads.clear()
+
+    await coordinator.async_set_schedule(enabled=True, on_time="07:00")
+
+    assert client.patched_payloads == []
+    assert coordinator.data.override_active is True
+    assert coordinator.data.schedule == ScheduleState(
+        enabled=True,
+        on_time="07:00",
+        off_time="18:00",
+        days="0,1,2,3,4,5",
+    )
+
+    await coordinator.async_set_display_power(True)
+
+    assert client.patched_payloads == [
+        {
+            "display_power_schedule_enabled": True,
+            "display_power_on_time": "07:00",
+            "display_power_off_time": "18:00",
+            "display_power_days": "0,1,2,3,4,5",
+        }
+    ]
+    assert coordinator.data.override_active is False
+
+
+async def test_display_power_on_restores_normal_schedule(hass):
+    client = FakeClient(settings=make_settings())
+    coordinator, _entry = await make_coordinator(hass, client)
+    await coordinator.async_set_display_power(False)
+
+    await coordinator.async_set_display_power(True)
+
+    assert client.patched_payloads[-1] == {
+        "display_power_schedule_enabled": False,
+        "display_power_on_time": "08:00",
+        "display_power_off_time": "18:00",
+        "display_power_days": "0,1,2,3,4,5",
+    }
+    assert coordinator.data.override_active is False
+    assert coordinator.data.schedule == ScheduleState(
+        enabled=False,
+        on_time="08:00",
+        off_time="18:00",
+        days="0,1,2,3,4,5",
+    )
+
+
+async def test_override_persists_across_restart(hass):
+    client = FakeClient(settings=make_settings())
+    coordinator, _entry = await make_coordinator(hass, client)
+    await coordinator.async_set_display_power(False)
+
+    fresh_entry = MockConfigEntry(domain=DOMAIN, entry_id="entry1")
+    fresh_entry.add_to_hass(hass)
+    coordinator2 = AnthiasCoordinator(hass, fresh_entry, client)
+    await coordinator2._async_setup()
+    await coordinator2.async_refresh()
+
+    assert coordinator2.data.override_active is True
+    assert coordinator2.data.schedule == ScheduleState(
+        enabled=False,
+        on_time="08:00",
+        off_time="18:00",
+        days="0,1,2,3,4,5",
+    )
+
+
+async def test_external_device_change_clears_override(hass):
+    client = FakeClient(settings=make_settings())
+    coordinator, _entry = await make_coordinator(hass, client)
+    await coordinator.async_set_display_power(False)
+    client.settings["display_power_on_time"] = "10:00"
+
+    await coordinator.async_refresh()
+
+    assert coordinator.data.override_active is False
+    assert coordinator.data.schedule == ScheduleState(
+        enabled=True,
+        on_time="10:00",
+        off_time="09:01",
+        days="0,1,2,3,4,5,6",
+    )
+
+
+async def test_api_error_on_display_power_off_leaves_state_unchanged(hass):
+    client = FakeClient(settings=make_settings())
+    coordinator, _entry = await make_coordinator(hass, client)
+    client.fail_patch = True
+
+    with pytest.raises(HomeAssistantError):
+        await coordinator.async_set_display_power(False)
+
+    assert coordinator.data.override_active is False
+    assert coordinator.data.schedule == ScheduleState(
+        enabled=False,
+        on_time="08:00",
+        off_time="18:00",
+        days="0,1,2,3,4,5",
+    )
+    client.fail_patch = False
+    fresh_entry = MockConfigEntry(domain=DOMAIN, entry_id="entry1")
+    fresh_entry.add_to_hass(hass)
+    coordinator2 = AnthiasCoordinator(hass, fresh_entry, client)
+    await coordinator2._async_setup()
+    await coordinator2.async_refresh()
+    assert coordinator2.data.override_active is False
+
+
+async def test_api_error_on_set_schedule_raises(hass):
+    client = FakeClient(settings=make_settings())
+    coordinator, _entry = await make_coordinator(hass, client)
+    client.fail_patch = True
+
+    with pytest.raises(HomeAssistantError):
+        await coordinator.async_set_schedule(enabled=True)
+
+
+async def test_setup_and_unload_entry(hass, aioclient_mock):
+    aioclient_mock.get("https://10.1.10.139/api/v2/info", json=INFO)
+    aioclient_mock.get(
+        "https://10.1.10.139/api/v2/device_settings",
+        json=make_settings(),
+    )
+    entry = MockConfigEntry(
+        domain=DOMAIN,
+        entry_id="entry1",
+        data={
+            CONF_HOST: "https://10.1.10.139",
+            CONF_API_TOKEN: "",
+            CONF_VERIFY_SSL: False,
+        },
+    )
+    entry.add_to_hass(hass)
+    with (
+        patch.object(
+            hass.config_entries,
+            "async_forward_entry_setups",
+            AsyncMock(return_value=True),
+        ) as forward,
+        patch.object(
+            hass.config_entries,
+            "async_unload_platforms",
+            AsyncMock(return_value=True),
+        ) as unload,
+    ):
+        assert await hass.config_entries.async_setup(entry.entry_id)
+        await hass.async_block_till_done()
+        assert isinstance(entry.runtime_data, AnthiasCoordinator)
+        forward.assert_awaited_once_with(entry, PLATFORMS)
+        assert await hass.config_entries.async_unload(entry.entry_id)
+        unload.assert_awaited_once_with(entry, PLATFORMS)
