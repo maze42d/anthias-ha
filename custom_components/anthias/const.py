@@ -2,6 +2,8 @@
 
 from datetime import timedelta
 
+from homeassistant.const import CONF_HOST
+
 DOMAIN = "anthias"
 
 CONF_API_TOKEN = "api_token"

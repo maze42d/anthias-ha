@@ -1,0 +1,45 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "Connect to Anthias",
+        "description": "Enter the address of your Anthias device.",
+        "data": {
+          "host": "Host",
+          "api_token": "API token",
+          "verify_ssl": "Verify SSL certificate"
+        },
+        "data_description": {
+          "host": "Hostname or IP address of the Anthias device (HTTPS is assumed).",
+          "api_token": "Optional API token, required only if authentication is enabled on the device.",
+          "verify_ssl": "Verify the device's TLS certificate. Turn off for Anthias's default self-signed certificate."
+        }
+      }
+    },
+    "error": {
+      "cannot_connect": "Failed to connect to the Anthias device.",
+      "unknown": "Unexpected error occurred."
+    },
+    "abort": {
+      "already_configured": "This Anthias device is already configured."
+    }
+  },
+  "entity": {
+    "switch": {
+      "schedule": {
+        "name": "Display schedule"
+      },
+      "display_power": {
+        "name": "Display power"
+      }
+    },
+    "time": {
+      "schedule_on_time": {
+        "name": "Schedule on time"
+      },
+      "schedule_off_time": {
+        "name": "Schedule off time"
+      }
+    }
+  }
+}
