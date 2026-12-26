@@ -113,6 +113,7 @@ class AnthiasCoordinator(DataUpdateCoordinator[AnthiasData]):
         )
         self._override_active = False
         self._saved_normal: ScheduleState | None = None
+        self._lock = asyncio.Lock()
 
     async def _async_setup(self) -> None:
         """Load persisted override state."""
@@ -158,35 +159,36 @@ class AnthiasCoordinator(DataUpdateCoordinator[AnthiasData]):
 
     async def _async_update_data(self) -> AnthiasData:
         """Fetch device info and settings."""
-        try:
-            info, settings = await asyncio.gather(
-                self.client.get_info(),
-                self.client.get_device_settings(),
-            )
-        except AnthiasError as err:
-            raise UpdateFailed(str(err)) from err
+        async with self._lock:
+            try:
+                info, settings = await asyncio.gather(
+                    self.client.get_info(),
+                    self.client.get_device_settings(),
+                )
+            except AnthiasError as err:
+                raise UpdateFailed(str(err)) from err
 
-        raw_schedule = _schedule_from_settings(settings)
+            raw_schedule = _schedule_from_settings(settings)
 
-        if self._override_active:
-            if (
-                self._saved_normal is None
-                or raw_schedule != _override_schedule()
-            ):
-                self._override_active = False
-                self._saved_normal = None
-                await self._async_save_state()
-                effective = raw_schedule
+            if self._override_active:
+                if (
+                    self._saved_normal is None
+                    or raw_schedule != _override_schedule()
+                ):
+                    self._override_active = False
+                    self._saved_normal = None
+                    await self._async_save_state()
+                    effective = raw_schedule
+                else:
+                    effective = self._saved_normal
             else:
-                effective = self._saved_normal
-        else:
-            effective = raw_schedule
+                effective = raw_schedule
 
-        return AnthiasData(
-            info=info,
-            schedule=effective,
-            override_active=self._override_active,
-        )
+            return AnthiasData(
+                info=info,
+                schedule=effective,
+                override_active=self._override_active,
+            )
 
     async def async_set_schedule(
         self,
@@ -196,74 +198,75 @@ class AnthiasCoordinator(DataUpdateCoordinator[AnthiasData]):
         off_time: str | None = None,
     ) -> None:
         """Update the user-visible display schedule."""
-        if self.data is None:
-            raise HomeAssistantError("Anthias data is not available")
+        async with self._lock:
+            if self.data is None:
+                raise HomeAssistantError("Anthias data is not available")
 
-        current = self.data.schedule
-        new_schedule = ScheduleState(
-            enabled=current.enabled if enabled is None else enabled,
-            on_time=current.on_time if on_time is None else on_time,
-            off_time=current.off_time if off_time is None else off_time,
-            days=current.days,
-        )
-
-        if self._override_active:
-            self._saved_normal = new_schedule
-            await self._async_save_state()
-            self.async_set_updated_data(
-                AnthiasData(
-                    info=self.data.info,
-                    schedule=new_schedule,
-                    override_active=True,
-                )
+            current = self.data.schedule
+            new_schedule = ScheduleState(
+                enabled=current.enabled if enabled is None else enabled,
+                on_time=current.on_time if on_time is None else on_time,
+                off_time=current.off_time if off_time is None else off_time,
+                days=current.days,
             )
-            return
 
-        payload: dict[str, Any] = {}
-        if enabled is not None:
-            payload["display_power_schedule_enabled"] = enabled
-        if on_time is not None:
-            payload["display_power_on_time"] = on_time
-        if off_time is not None:
-            payload["display_power_off_time"] = off_time
+            if self._override_active:
+                self._saved_normal = new_schedule
+                await self._async_save_state()
+                self.async_set_updated_data(
+                    AnthiasData(
+                        info=self.data.info,
+                        schedule=new_schedule,
+                        override_active=True,
+                    )
+                )
+                return
 
-        if payload:
-            try:
-                await self.client.update_device_settings(payload)
-            except AnthiasError as err:
-                raise HomeAssistantError(str(err)) from err
+            payload: dict[str, Any] = {}
+            if enabled is not None:
+                payload["display_power_schedule_enabled"] = enabled
+            if on_time is not None:
+                payload["display_power_on_time"] = on_time
+            if off_time is not None:
+                payload["display_power_off_time"] = off_time
+
+            if payload:
+                try:
+                    await self.client.update_device_settings(payload)
+                except AnthiasError as err:
+                    raise HomeAssistantError(str(err)) from err
 
         await self.async_refresh()
 
     async def async_set_display_power(self, on: bool) -> None:
         """Turn the display power override on or off."""
-        if self.data is None:
-            raise HomeAssistantError("Anthias data is not available")
+        async with self._lock:
+            if self.data is None:
+                raise HomeAssistantError("Anthias data is not available")
 
-        if on:
-            if not self._override_active:
-                return
-            normal = self._saved_normal or self.data.schedule
-            try:
-                await self.client.update_device_settings(normal.as_payload())
-            except AnthiasError as err:
-                raise HomeAssistantError(str(err)) from err
-            self._override_active = False
-            self._saved_normal = None
-            await self._async_save_state()
-            await self.async_refresh()
-            return
+            if on:
+                if not self._override_active:
+                    return
+                normal = self._saved_normal or self.data.schedule
+                try:
+                    await self.client.update_device_settings(normal.as_payload())
+                except AnthiasError as err:
+                    raise HomeAssistantError(str(err)) from err
+                self._override_active = False
+                self._saved_normal = None
+                await self._async_save_state()
+            else:
+                if self._override_active:
+                    return
+                normal = self.data.schedule
+                try:
+                    await self.client.update_device_settings(
+                        _override_schedule().as_payload()
+                    )
+                except AnthiasError as err:
+                    raise HomeAssistantError(str(err)) from err
+                self._override_active = True
+                self._saved_normal = normal
+                await self._async_save_state()
 
-        if self._override_active:
-            return
-        normal = self.data.schedule
-        try:
-            await self.client.update_device_settings(
-                _override_schedule().as_payload()
-            )
-        except AnthiasError as err:
-            raise HomeAssistantError(str(err)) from err
-        self._override_active = True
-        self._saved_normal = normal
-        await self._async_save_state()
         await self.async_refresh()

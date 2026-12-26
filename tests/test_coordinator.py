@@ -1,5 +1,6 @@
 """Tests for the Anthias coordinator and override logic."""
 
+import asyncio
 from unittest.mock import AsyncMock, patch
 
 import pytest
@@ -64,6 +65,25 @@ class FakeClient:
             raise AnthiasApiError("PATCH failed")
         self.patched_payloads.append(dict(payload))
         self.settings.update(payload)
+
+
+class BlockingClient(FakeClient):
+    """Fake client whose next get_device_settings can be held in flight."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.block_next = False
+        self.get_started = asyncio.Event()
+        self.release_get = asyncio.Event()
+
+    async def get_device_settings(self):
+        if self.block_next:
+            self.block_next = False
+            snapshot = await super().get_device_settings()
+            self.get_started.set()
+            await self.release_get.wait()
+            return snapshot
+        return await super().get_device_settings()
 
 
 async def make_coordinator(hass, client, entry_id="entry1"):
@@ -189,6 +209,33 @@ async def test_display_power_on_restores_normal_schedule(hass):
     )
 
 
+async def test_in_flight_poll_does_not_clear_new_override(hass):
+    client = BlockingClient(settings=make_settings())
+    coordinator, _entry = await make_coordinator(hass, client)
+    client.block_next = True
+    poll_task = asyncio.create_task(coordinator.async_refresh())
+    await client.get_started.wait()
+
+    mutation_task = asyncio.create_task(coordinator.async_set_display_power(False))
+    await asyncio.sleep(0)
+    client.release_get.set()
+    await asyncio.gather(poll_task, mutation_task)
+
+    assert coordinator.data.override_active is True
+    assert coordinator.data.schedule == ScheduleState(
+        enabled=False,
+        on_time="08:00",
+        off_time="18:00",
+        days="0,1,2,3,4,5",
+    )
+    assert client.settings == make_settings(
+        display_power_schedule_enabled=True,
+        display_power_on_time="09:00",
+        display_power_off_time="09:01",
+        display_power_days="0,1,2,3,4,5,6",
+    )
+
+
 async def test_override_persists_across_restart(hass):
     client = FakeClient(settings=make_settings())
     coordinator, _entry = await make_coordinator(hass, client)
@@ -250,13 +297,64 @@ async def test_api_error_on_display_power_off_leaves_state_unchanged(hass):
     assert coordinator2.data.override_active is False
 
 
-async def test_api_error_on_set_schedule_raises(hass):
+async def test_api_error_on_display_power_on_preserves_override(hass):
+    client = FakeClient(settings=make_settings())
+    coordinator, _entry = await make_coordinator(hass, client)
+    await coordinator.async_set_display_power(False)
+    client.fail_patch = True
+
+    with pytest.raises(HomeAssistantError):
+        await coordinator.async_set_display_power(True)
+
+    assert coordinator.data.override_active is True
+    assert coordinator.data.schedule == ScheduleState(
+        enabled=False,
+        on_time="08:00",
+        off_time="18:00",
+        days="0,1,2,3,4,5",
+    )
+    client.fail_patch = False
+    fresh_entry = MockConfigEntry(domain=DOMAIN, entry_id="entry1")
+    fresh_entry.add_to_hass(hass)
+    coordinator2 = AnthiasCoordinator(hass, fresh_entry, client)
+    await coordinator2._async_setup()
+    await coordinator2.async_refresh()
+    assert coordinator2.data.override_active is True
+    assert coordinator2.data.schedule == ScheduleState(
+        enabled=False,
+        on_time="08:00",
+        off_time="18:00",
+        days="0,1,2,3,4,5",
+    )
+
+
+async def test_api_error_on_set_schedule_preserves_state(hass):
     client = FakeClient(settings=make_settings())
     coordinator, _entry = await make_coordinator(hass, client)
     client.fail_patch = True
 
     with pytest.raises(HomeAssistantError):
-        await coordinator.async_set_schedule(enabled=True)
+        await coordinator.async_set_schedule(enabled=True, on_time="07:00")
+
+    assert coordinator.data.schedule == ScheduleState(
+        enabled=False,
+        on_time="08:00",
+        off_time="18:00",
+        days="0,1,2,3,4,5",
+    )
+    client.fail_patch = False
+    fresh_entry = MockConfigEntry(domain=DOMAIN, entry_id="entry1")
+    fresh_entry.add_to_hass(hass)
+    coordinator2 = AnthiasCoordinator(hass, fresh_entry, client)
+    await coordinator2._async_setup()
+    await coordinator2.async_refresh()
+    assert coordinator2.data.override_active is False
+    assert coordinator2.data.schedule == ScheduleState(
+        enabled=False,
+        on_time="08:00",
+        off_time="18:00",
+        days="0,1,2,3,4,5",
+    )
 
 
 async def test_setup_and_unload_entry(hass, aioclient_mock):

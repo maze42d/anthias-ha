@@ -16,6 +16,13 @@ def test_normalize_host():
     assert normalize_host("10.1.10.139") == "https://10.1.10.139"
     assert normalize_host("http://host:8000/") == "http://host:8000"
     assert normalize_host(" https://host/ ") == "https://host"
+    assert normalize_host("HTTPS://Host/") == "https://Host"
+
+
+@pytest.mark.parametrize("host", ["", "   ", "/", "http://", "https://", "http:///"])
+def test_normalize_host_rejects_empty(host):
+    with pytest.raises(ValueError):
+        normalize_host(host)
 
 
 async def test_get_device_settings_success(hass, aioclient_mock):
@@ -91,3 +98,34 @@ async def test_connection_error(hass, aioclient_mock):
 
     with pytest.raises(AnthiasConnectionError):
         await client.get_info()
+
+
+class _FakeResponse:
+    status = 200
+    reason = "OK"
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *args):
+        return False
+
+    async def json(self, content_type=None):
+        return {"ok": True}
+
+
+class _RecordingSession:
+    def __init__(self):
+        self.kwargs = None
+
+    def request(self, method, url, **kwargs):
+        self.kwargs = kwargs
+        return _FakeResponse()
+
+
+async def test_verify_ssl_forwarded_to_request():
+    session = _RecordingSession()
+    client = AnthiasClient(session, "10.1.10.139", verify_ssl=True)
+
+    assert await client.get_info() == {"ok": True}
+    assert session.kwargs["ssl"] is True

@@ -29,10 +29,19 @@ class AnthiasApiError(AnthiasError):
 
 def normalize_host(host: str) -> str:
     """Normalize an Anthias host into a base URL."""
-    value = host.strip().rstrip("/")
-    if not value.startswith(("http://", "https://")):
-        value = f"https://{value}"
-    return value
+    value = host.strip()
+    if not value:
+        raise ValueError("Host is required")
+    if value.lower().startswith(("http://", "https://")):
+        scheme, _, remainder = value.partition("://")
+        host_part = remainder.strip().strip("/")
+        if not host_part:
+            raise ValueError("Host is required")
+        return f"{scheme.lower()}://{host_part}"
+    host_part = value.strip("/")
+    if not host_part:
+        raise ValueError("Host is required")
+    return f"https://{host_part}"
 
 
 class AnthiasClient:

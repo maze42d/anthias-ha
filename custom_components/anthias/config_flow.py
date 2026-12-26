@@ -38,37 +38,41 @@ class AnthiasConfigFlow(ConfigFlow, domain=DOMAIN):
         """Handle the user step."""
         errors: dict[str, str] = {}
         if user_input is not None:
-            host = normalize_host(user_input[CONF_HOST])
-            token = user_input.get(CONF_API_TOKEN) or None
-            verify_ssl = user_input.get(CONF_VERIFY_SSL, DEFAULT_VERIFY_SSL)
-            client = AnthiasClient(
-                async_get_clientsession(self.hass),
-                host,
-                token=token,
-                verify_ssl=verify_ssl,
-            )
             try:
-                info, settings = await asyncio.gather(
-                    client.get_info(),
-                    client.get_device_settings(),
-                )
-            except (AnthiasConnectionError, AnthiasApiError):
-                errors["base"] = "cannot_connect"
-            except Exception:
-                _LOGGER.exception("Unexpected error connecting to Anthias")
-                errors["base"] = "unknown"
+                host = normalize_host(user_input[CONF_HOST])
+            except ValueError:
+                errors["base"] = "invalid_host"
             else:
-                unique_id = str(info.get("mac_address") or host)
-                await self.async_set_unique_id(unique_id)
-                self._abort_if_unique_id_configured()
-                return self.async_create_entry(
-                    title=settings.get("player_name") or host,
-                    data={
-                        CONF_HOST: host,
-                        CONF_API_TOKEN: user_input.get(CONF_API_TOKEN, ""),
-                        CONF_VERIFY_SSL: verify_ssl,
-                    },
+                token = user_input.get(CONF_API_TOKEN) or None
+                verify_ssl = user_input.get(CONF_VERIFY_SSL, DEFAULT_VERIFY_SSL)
+                client = AnthiasClient(
+                    async_get_clientsession(self.hass),
+                    host,
+                    token=token,
+                    verify_ssl=verify_ssl,
                 )
+                try:
+                    info, settings = await asyncio.gather(
+                        client.get_info(),
+                        client.get_device_settings(),
+                    )
+                except (AnthiasConnectionError, AnthiasApiError):
+                    errors["base"] = "cannot_connect"
+                except Exception:
+                    _LOGGER.exception("Unexpected error connecting to Anthias")
+                    errors["base"] = "unknown"
+                else:
+                    unique_id = str(info.get("mac_address") or host)
+                    await self.async_set_unique_id(unique_id)
+                    self._abort_if_unique_id_configured()
+                    return self.async_create_entry(
+                        title=settings.get("player_name") or host,
+                        data={
+                            CONF_HOST: host,
+                            CONF_API_TOKEN: user_input.get(CONF_API_TOKEN, ""),
+                            CONF_VERIFY_SSL: verify_ssl,
+                        },
+                    )
 
         return self.async_show_form(
             step_id="user",

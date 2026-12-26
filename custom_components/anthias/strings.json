@@ -18,6 +18,7 @@
     },
     "error": {
       "cannot_connect": "Failed to connect to the Anthias device.",
+      "invalid_host": "Enter a valid hostname or IP address.",
       "unknown": "Unexpected error occurred."
     },
     "abort": {
